@@ -116,13 +116,13 @@ func (b *Builder[T]) WithExists(relations ...string) *Builder[T] {
 // When querying multiple models, prefer [Builder.WithCount] to load counts in
 // a single query.
 func LoadCount[T any](ctx context.Context, m *T, relations ...string) error {
-	return query[T]().WithCount(relations...).load(ctx, values(m))
+	return query[T]().WithCount(relations...).loadInto(ctx, values(m), "LoadCount")
 }
 
 // LoadExists populates model:"exists=relation" fields on an already-loaded
 // model, as described by [Builder.WithExists].
 func LoadExists[T any](ctx context.Context, m *T, relations ...string) error {
-	return query[T]().WithExists(relations...).load(ctx, values(m))
+	return query[T]().WithExists(relations...).loadInto(ctx, values(m), "LoadExists")
 }
 
 // LoadSum populates the model:"sum=relation.column" field on an already-loaded
@@ -130,25 +130,25 @@ func LoadExists[T any](ctx context.Context, m *T, relations ...string) error {
 //
 //	err := model.LoadSum(ctx, &user, "posts", "votes")
 func LoadSum[T any](ctx context.Context, m *T, relation, column string) error {
-	return query[T]().WithSum(relation, column).load(ctx, values(m))
+	return query[T]().WithSum(relation, column).loadInto(ctx, values(m), "LoadSum")
 }
 
 // LoadAvg populates the model:"avg=relation.column" field on an already-loaded
 // model, as described by [Builder.WithAvg].
 func LoadAvg[T any](ctx context.Context, m *T, relation, column string) error {
-	return query[T]().WithAvg(relation, column).load(ctx, values(m))
+	return query[T]().WithAvg(relation, column).loadInto(ctx, values(m), "LoadAvg")
 }
 
 // LoadMin populates the model:"min=relation.column" field on an already-loaded
 // model, as described by [Builder.WithMin].
 func LoadMin[T any](ctx context.Context, m *T, relation, column string) error {
-	return query[T]().WithMin(relation, column).load(ctx, values(m))
+	return query[T]().WithMin(relation, column).loadInto(ctx, values(m), "LoadMin")
 }
 
 // LoadMax populates the model:"max=relation.column" field on an already-loaded
 // model, as described by [Builder.WithMax].
 func LoadMax[T any](ctx context.Context, m *T, relation, column string) error {
-	return query[T]().WithMax(relation, column).load(ctx, values(m))
+	return query[T]().WithMax(relation, column).loadInto(ctx, values(m), "LoadMax")
 }
 
 // values returns m as the one model to load into.
@@ -193,6 +193,10 @@ func (s *schema) aggregated(name, fn, column string) (*relation, aggregateField)
 func (s *schema) loadAggregate(ctx context.Context, models []reflect.Value, a aggregateLoad) error {
 	r, f := s.aggregated(a.relation, a.fn, a.column)
 	related := schemaFor(r.related)
+	ctx, err := related.connect(ctx, reflect.Value{})
+	if err != nil {
+		return err
+	}
 	k := r.keys(s, related)
 	local := s.keyField(k.local, r)
 	fieldType := models[0].FieldByIndex(f.index).Type()

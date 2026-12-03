@@ -26,7 +26,7 @@ import (
 // Attach returns an error if m (or a passed model) has a zero ID, and panics
 // if relation is not a join-table relationship.
 func Attach[T, K any](ctx context.Context, m *T, relation string, keys ...K) error {
-	join, err := joinOf(m, relation, "Attach")
+	ctx, join, err := joinOf(ctx, m, relation, "Attach")
 	if err != nil {
 		return err
 	}
@@ -45,7 +45,7 @@ func Attach[T, K any](ctx context.Context, m *T, relation string, keys ...K) err
 //		admin.ID: {"level": "owner", "expires_at": expires},
 //	})
 func AttachWith[T any, K comparable](ctx context.Context, m *T, relation string, links map[K]db.Values) error {
-	join, err := joinOf(m, relation, "AttachWith")
+	ctx, join, err := joinOf(ctx, m, relation, "AttachWith")
 	if err != nil {
 		return err
 	}
@@ -62,7 +62,7 @@ func AttachWith[T any, K comparable](ctx context.Context, m *T, relation string,
 // updated_at, UpdateJoinRow updates it automatically. If m is not linked to
 // key, UpdateJoinRow makes no changes and returns nil.
 func UpdateJoinRow[T, K any](ctx context.Context, m *T, relation string, key K, values db.Values) error {
-	join, err := joinOf(m, relation, "UpdateJoinRow")
+	ctx, join, err := joinOf(ctx, m, relation, "UpdateJoinRow")
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,7 @@ func UpdateJoinRow[T, K any](ctx context.Context, m *T, relation string, key K, 
 // persisted related models) and returns the number of rows removed. To detach
 // every linked record, call [Sync] with an empty slice.
 func Detach[T, K any](ctx context.Context, m *T, relation string, keys ...K) (int64, error) {
-	join, err := joinOf(m, relation, "Detach")
+	ctx, join, err := joinOf(ctx, m, relation, "Detach")
 	if err != nil || len(keys) == 0 {
 		return 0, err
 	}
@@ -209,7 +209,7 @@ func distinct[K any](keys []K) []K {
 // updates the keys that change returns for them, in a transaction. The
 // rows it inserts and updates get each key's values.
 func relink[T, K any](ctx context.Context, m *T, relation, operation string, change func(linked []K) Changes[K], values func(K) db.Values) (Changes[K], error) {
-	join, err := joinOf(m, relation, operation)
+	ctx, join, err := joinOf(ctx, m, relation, operation)
 	if err != nil {
 		return noChanges[K](), err
 	}
@@ -440,10 +440,10 @@ func sortedKeys[K comparable](links map[K]db.Values) []K {
 	return keys
 }
 
-// joinOf returns the join table of m's relationship. It panics when the
-// relationship has no join table, and returns an error when m has no ID
-// yet.
-func joinOf[T any](m *T, relation, operation string) (join, error) {
+// joinOf returns the join table of m's relationship, and ctx bound to the
+// relationship's connection. It panics when the relationship has no join
+// table, and returns an error when m has no ID yet.
+func joinOf[T any](ctx context.Context, m *T, relation, operation string) (context.Context, join, error) {
 	s := schemaOf[T]()
 	r := s.relation(relation)
 	if !r.kind.joined() {
@@ -451,15 +451,19 @@ func joinOf[T any](m *T, relation, operation string) (join, error) {
 	}
 	v := reflect.ValueOf(m).Elem()
 	if err := s.requireID(v, operation); err != nil {
-		return join{}, err
+		return ctx, join{}, err
 	}
 
 	related := schemaFor(r.related)
+	ctx, err := s.connectRelated(ctx, v, related)
+	if err != nil {
+		return ctx, join{}, err
+	}
 	j := r.joinFor(s, related, s.keyOf(v))
 	if r.scope != "" {
 		j.scoped = r.rows(s, related, nil).Where(r.keys(s, related).remote, "=", j.key)
 		j.relatedKey = related.table + "." + related.key.Column
 	}
 
-	return j, nil
+	return ctx, j, nil
 }

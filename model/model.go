@@ -20,7 +20,8 @@
 //
 // Entry points such as [Query], [Find], [Create], [Update], and [Delete] run
 // on the database carried by ctx, joining any open transaction started with
-// db.Transaction. Call [Builder.On] to target a specific connection instead.
+// db.Transaction. Call [Builder.On] to target a specific connection instead,
+// or implement [Connector] on a model whose rows live on another connection.
 // Missing rows return [*db.NotFoundError], which maps to HTTP 404.
 //
 // # Relationships
@@ -131,6 +132,8 @@ type schema struct {
 	// routeColumn is the column a RouteKeyName method names, or "" for the
 	// ID.
 	routeColumn string
+	// connector reports whether the model implements [Connector].
+	connector bool
 }
 
 // A joinRow is the field of an element type, tagged model:"join", that
@@ -247,6 +250,7 @@ func readSchema(t reflect.Type) *schema {
 		}
 	}
 	checkHooks(t)
+	s.connector = reflect.PointerTo(s.model).Implements(connectorType)
 	if named, ok := reflect.New(t).Interface().(interface{ TableName() string }); ok {
 		s.table = named.TableName()
 	}

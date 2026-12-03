@@ -47,6 +47,16 @@ func FindMany[T any](ctx context.Context, keys any) ([]T, error) {
 // insert. Create then dispatches a [Created] event.
 func Create[T any](ctx context.Context, m *T) error {
 	s := writeSchema[T]("Create")
+	ctx, err := s.connect(ctx, reflect.ValueOf(m).Elem())
+	if err != nil {
+		return err
+	}
+
+	return createModel(ctx, s, m)
+}
+
+// createModel runs Create on ctx, which is bound to m's connection.
+func createModel[T any](ctx context.Context, s *schema, m *T) error {
 	create := func(ctx context.Context) error {
 		if err := s.create(ctx, reflect.ValueOf(m).Elem()); err != nil {
 			return err
@@ -79,9 +89,13 @@ func Create[T any](ctx context.Context, m *T) error {
 // transaction commits. If any insert fails, the transaction rolls back, no
 // events are dispatched, and models is left unchanged.
 func CreateMany[T any](ctx context.Context, models []T) error {
-	writeSchema[T]("CreateMany")
+	s := writeSchema[T]("CreateMany")
+	ctx, err := s.connectAll(ctx, elems(reflect.ValueOf(models)), "CreateMany")
+	if err != nil {
+		return err
+	}
 
-	return createAll(ctx, models, Create[T])
+	return createAll(ctx, models, func(ctx context.Context, m *T) error { return createModel(ctx, s, m) })
 }
 
 // CreateRelated inserts related through one of m's relationships, setting its
@@ -105,8 +119,23 @@ func CreateRelated[T, R any](ctx context.Context, m *T, relation string, related
 	if err != nil {
 		return err
 	}
+	ctx, err = connectCreated(ctx, m, []R{*related}, "CreateRelated")
+	if err != nil {
+		return err
+	}
 
 	return create(ctx, related)
+}
+
+// connectCreated returns ctx bound to the connection that related models
+// of m are created on: the one they choose when R implements [Connector],
+// and otherwise m's.
+func connectCreated[T, R any](ctx context.Context, m *T, related []R, operation string) (context.Context, error) {
+	if s := schemaOf[R](); s.connector {
+		return s.connectAll(ctx, elems(reflect.ValueOf(related)), operation)
+	}
+
+	return schemaOf[T]().connect(ctx, reflect.ValueOf(m).Elem())
 }
 
 // CreateManyRelated inserts every element of related through one of m's
@@ -117,6 +146,10 @@ func CreateRelated[T, R any](ctx context.Context, m *T, relation string, related
 //	err := model.CreateManyRelated(ctx, &post, "tags", tags)
 func CreateManyRelated[T, R any](ctx context.Context, m *T, relation string, related []R) error {
 	create, err := creator[T, R](m, relation, "CreateManyRelated")
+	if err != nil {
+		return err
+	}
+	ctx, err = connectCreated(ctx, m, related, "CreateManyRelated")
 	if err != nil {
 		return err
 	}
@@ -244,6 +277,17 @@ func writeSchema[T any](operation string) *schema {
 	return s
 }
 
+// bound starts a query of T on the connection ctx is bound to, for a write
+// that has bound ctx to its model's connection already.
+func bound[T any](ctx context.Context) *Builder[T] {
+	b := Query[T]()
+	if b.schema.connector {
+		b.conn = db.From(ctx)
+	}
+
+	return b
+}
+
 // create sets the timestamps of the model that v holds and inserts it.
 func (s *schema) create(ctx context.Context, v reflect.Value) error {
 	at := stampTime(ctx)
@@ -275,6 +319,10 @@ func Save[T any](ctx context.Context, m *T) error {
 	if err := s.requireID(v, "Save"); err != nil {
 		return err
 	}
+	ctx, err := s.connect(ctx, v)
+	if err != nil {
+		return err
+	}
 	stamp(v, s.updatedAt, stampTime(ctx), false)
 
 	values := db.Values{}
@@ -289,7 +337,7 @@ func Save[T any](ctx context.Context, m *T) error {
 	}
 
 	return db.Transaction(ctx, func(ctx context.Context) error {
-		before, err := Query[T]().Where(s.key.Column, "=", s.keyOf(v)).LockForUpdate().First(ctx)
+		before, err := bound[T](ctx).Where(s.key.Column, "=", s.keyOf(v)).LockForUpdate().First(ctx)
 		if err != nil {
 			return err
 		}
@@ -312,6 +360,16 @@ func Save[T any](ctx context.Context, m *T) error {
 // dispatches an [Updated] event afterward.
 func Update[T any](ctx context.Context, m *T, values db.Values) error {
 	s := writeSchema[T]("Update")
+	ctx, err := s.connect(ctx, reflect.ValueOf(m).Elem())
+	if err != nil {
+		return err
+	}
+
+	return update(ctx, s, m, values)
+}
+
+// update runs Update on ctx, which is bound to m's connection.
+func update[T any](ctx context.Context, s *schema, m *T, values db.Values) error {
 	v := reflect.ValueOf(m).Elem()
 	if err := s.requireID(v, "Update"); err != nil {
 		return err
@@ -365,13 +423,24 @@ func resolveValues(values db.Values) db.Values {
 // Increment updates updated_at, runs [UpdatingHook], and dispatches [Updated]
 // just like [Update].
 func Increment[T any](ctx context.Context, m *T, column string, by int64) error {
-	return Update(ctx, m, db.Values{column: adding(ctx, column, by)})
+	return adjust(ctx, m, "Increment", column, by)
 }
 
 // Decrement atomically subtracts by from column on m's database row and
 // updates that field on m, as described by [Increment].
 func Decrement[T any](ctx context.Context, m *T, column string, by int64) error {
-	return Update(ctx, m, db.Values{column: adding(ctx, column, -by)})
+	return adjust(ctx, m, "Decrement", column, -by)
+}
+
+// adjust adds by to column on m's row, as Increment and Decrement do.
+func adjust[T any](ctx context.Context, m *T, operation, column string, by int64) error {
+	s := writeSchema[T](operation)
+	ctx, err := s.connect(ctx, reflect.ValueOf(m).Elem())
+	if err != nil {
+		return err
+	}
+
+	return update(ctx, s, m, db.Values{column: adding(ctx, column, by)})
 }
 
 // adding returns the expression that adds by to column on ctx's
@@ -432,6 +501,16 @@ func updating[T any](ctx context.Context, m *T, values db.Values, named bool, be
 // [Deleted] event.
 func Delete[T any](ctx context.Context, m *T) error {
 	s := writeSchema[T]("Delete")
+	ctx, err := s.connect(ctx, reflect.ValueOf(m).Elem())
+	if err != nil {
+		return err
+	}
+
+	return deleteModel(ctx, s, m)
+}
+
+// deleteModel runs Delete on ctx, which is bound to m's connection.
+func deleteModel[T any](ctx context.Context, s *schema, m *T) error {
 	remove := func(ctx context.Context) error {
 		deleted, err := db.Table(s.table).Where(s.key.Column, "=", s.keyOf(reflect.ValueOf(m).Elem())).Delete(ctx)
 		if err == nil && deleted == 0 {
@@ -527,7 +606,11 @@ func Refresh[T any](ctx context.Context, m *T) error {
 			held = append(held, r.name)
 		}
 	}
-	fresh, err := Query[T]().With(held...).Where(s.key.Column, "=", s.keyOf(v)).First(ctx)
+	ctx, err := s.connect(ctx, v)
+	if err != nil {
+		return err
+	}
+	fresh, err := bound[T](ctx).With(held...).Where(s.key.Column, "=", s.keyOf(v)).First(ctx)
 	if err == nil {
 		*m = fresh
 	}
@@ -540,8 +623,14 @@ func Refresh[T any](ctx context.Context, m *T) error {
 // [*db.NotFoundError].
 func Fresh[T any](ctx context.Context, m *T) (T, error) {
 	s := writeSchema[T]("Fresh")
+	v := reflect.ValueOf(m).Elem()
+	ctx, err := s.connect(ctx, v)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
 
-	return Query[T]().Where(s.key.Column, "=", s.keyOf(reflect.ValueOf(m).Elem())).First(ctx)
+	return bound[T](ctx).Where(s.key.Column, "=", s.keyOf(v)).First(ctx)
 }
 
 // Destroy loads and deletes the models whose primary keys are in keys inside a
@@ -558,14 +647,18 @@ func Destroy[T any, K any](ctx context.Context, keys ...K) (int64, error) {
 		return 0, nil
 	}
 
+	ctx, err := s.connect(ctx, reflect.Value{})
+	if err != nil {
+		return 0, err
+	}
 	var deleted int64
-	err := db.Transaction(ctx, func(ctx context.Context) error {
-		models, err := Query[T]().WhereIn(s.key.Column, keys).Get(ctx)
+	err = db.Transaction(ctx, func(ctx context.Context) error {
+		models, err := bound[T](ctx).WhereIn(s.key.Column, keys).Get(ctx)
 		if err != nil {
 			return err
 		}
 		for i := range models {
-			if err := Delete(ctx, &models[i]); err != nil {
+			if err := deleteModel(ctx, s, &models[i]); err != nil {
 				return err
 			}
 			deleted++
@@ -605,7 +698,10 @@ func Keys[T any](models []T) []any {
 // set to false.
 func FirstOrCreate[T any](ctx context.Context, attributes, values db.Values) (m T, created bool, err error) {
 	s := schemaOf[T]()
-	query := Query[T]()
+	if ctx, err = s.connect(ctx, reflect.Value{}); err != nil {
+		return m, false, err
+	}
+	query := bound[T](ctx)
 	for _, column := range slices.Sorted(maps.Keys(attributes)) {
 		query = query.Where(column, "=", attributes[column])
 	}
@@ -693,6 +789,10 @@ func Upsert[T any](ctx context.Context, models []T, unique []string, update ...s
 	if len(models) == 0 {
 		return 0, nil
 	}
+	ctx, err := s.connectAll(ctx, elems(reflect.ValueOf(models)), "Upsert")
+	if err != nil {
+		return 0, err
+	}
 
 	columns, rows := rowsOf(ctx, s, models)
 	if len(update) == 0 {
@@ -723,6 +823,10 @@ func InsertMany[T any](ctx context.Context, models []T) error {
 	s := writeSchema[T]("InsertMany")
 	if len(models) == 0 {
 		return nil
+	}
+	ctx, err := s.connectAll(ctx, elems(reflect.ValueOf(models)), "InsertMany")
+	if err != nil {
+		return err
 	}
 
 	columns, rows := rowsOf(ctx, s, models)

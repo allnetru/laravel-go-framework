@@ -21,7 +21,8 @@ import (
 // unqualified names are checked against T.
 //
 // Queries run on the database connection carried by ctx, joining any active
-// transaction. Call [Builder.On] to target a specific connection instead.
+// transaction, or on the connection T's [Connector] chooses. Call
+// [Builder.On] to target a specific connection instead.
 // Model queries select all columns of T's table by default; use
 // [Builder.Select] to project columns for a subquery, or start with [db.Table]
 // for grouped aggregates.
@@ -29,7 +30,10 @@ type Builder[T any] struct {
 	schema *schema
 	// conn is the connection from On, or nil for the connection of the
 	// ctx that runs the query.
-	conn    *db.DB
+	conn *db.DB
+	// parent binds ctx to the connection of the model whose relationship
+	// the query reads, for a model without a Connector, or is nil.
+	parent  func(ctx context.Context) (context.Context, error)
 	query   *db.Query
 	loading loading
 	// unioned reports whether the query has a union, whose order names the
@@ -60,7 +64,9 @@ func query[T any]() *Builder[T] {
 }
 
 // On returns a copy of the builder that runs its query and loads eager
-// relationships on conn instead of the connection carried by ctx.
+// relationships on conn instead of the connection carried by ctx or chosen
+// by T's [Connector]. Relationships whose models implement Connector still
+// load on the connections those choose.
 func (b *Builder[T]) On(conn *db.DB) *Builder[T] {
 	c := *b
 	c.conn = conn
@@ -69,13 +75,18 @@ func (b *Builder[T]) On(conn *db.DB) *Builder[T] {
 }
 
 // context returns the context the builder's queries run with: ctx, on the
-// connection from On when it has one.
-func (b *Builder[T]) context(ctx context.Context) context.Context {
-	if b.conn == nil {
-		return ctx
+// connection from On when it has one, or else on the one T's Connector
+// chooses, or else on the connection of the model whose relationship the
+// query reads.
+func (b *Builder[T]) context(ctx context.Context) (context.Context, error) {
+	switch {
+	case b.conn != nil:
+		return b.conn.Context(ctx), nil
+	case b.parent != nil && !b.schema.connector:
+		return b.parent(ctx)
 	}
 
-	return b.conn.Context(ctx)
+	return b.schema.connect(ctx, reflect.Value{})
 }
 
 func (b *Builder[T]) with(q *db.Query) *Builder[T] {
@@ -534,14 +545,22 @@ func (b *Builder[T]) Select(columns ...string) *db.Query {
 // ToSQL returns the generated SQL SELECT statement and its bound arguments for
 // the connection carried by ctx.
 func (b *Builder[T]) ToSQL(ctx context.Context) (string, []any, error) {
-	return b.query.ToSQL(b.context(ctx))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return b.query.ToSQL(ctx)
 }
 
 // Get executes the query and returns all matching models along with any
 // relationships requested via [Builder.With]. When no rows match, Get returns
 // an empty non-nil slice so JSON encoding produces [].
 func (b *Builder[T]) Get(ctx context.Context) ([]T, error) {
-	ctx = b.context(ctx)
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return []T{}, err
+	}
 	models, err := b.get(ctx, b.query)
 	if err != nil {
 		return models, err
@@ -605,8 +624,11 @@ func (b *Builder[T]) Sole(ctx context.Context) (T, error) {
 // relationships loaded. No match is a [*db.NotFoundError], and more than
 // one is a [*db.MultipleRowsError].
 func (b *Builder[T]) one(ctx context.Context, limit int) (T, error) {
-	ctx = b.context(ctx)
 	var m T
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return m, err
+	}
 	models, err := b.get(ctx, b.query.Limit(limit))
 	switch {
 	case err != nil:
@@ -623,18 +645,33 @@ func (b *Builder[T]) one(ctx context.Context, limit int) (T, error) {
 
 // Count returns the number of matching models.
 func (b *Builder[T]) Count(ctx context.Context) (int, error) {
-	return b.query.Count(b.context(ctx))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	return b.query.Count(ctx)
 }
 
 // Exists reports whether at least one model matches the query.
 func (b *Builder[T]) Exists(ctx context.Context) (bool, error) {
-	return b.query.Exists(b.context(ctx))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	return b.query.Exists(ctx)
 }
 
 // CountDistinct returns the number of distinct non-NULL values in column
 // across matching models.
 func (b *Builder[T]) CountDistinct(ctx context.Context, column string) (int, error) {
-	return b.query.CountDistinct(b.context(ctx), b.schema.column(column))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	return b.query.CountDistinct(ctx, b.schema.column(column))
 }
 
 // Sum returns the sum of column across matching models as V, returning 0 when
@@ -642,28 +679,52 @@ func (b *Builder[T]) CountDistinct(ctx context.Context, column string) (int, err
 //
 //	votes, err := model.Query[Post]().Where("user_id", "=", user.ID).Sum[int64](ctx, "votes")
 func (b *Builder[T]) Sum[V any](ctx context.Context, column string) (V, error) {
-	return b.query.Sum[V](b.context(ctx), b.schema.column(column))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+
+	return b.query.Sum[V](ctx, b.schema.column(column))
 }
 
 // Avg returns the average of column across matching models as V. Use a pointer
 // type such as *float64 when the query may match zero rows, in which case Avg
 // returns nil.
 func (b *Builder[T]) Avg[V any](ctx context.Context, column string) (V, error) {
-	return b.query.Avg[V](b.context(ctx), b.schema.column(column))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+
+	return b.query.Avg[V](ctx, b.schema.column(column))
 }
 
 // Min returns the smallest value of column across matching models as V. Use a
 // pointer type when the query may match zero rows, in which case Min returns
 // nil.
 func (b *Builder[T]) Min[V any](ctx context.Context, column string) (V, error) {
-	return b.query.Min[V](b.context(ctx), b.schema.column(column))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+
+	return b.query.Min[V](ctx, b.schema.column(column))
 }
 
 // Max returns the largest value of column across matching models as V. Use a
 // pointer type when the query may match zero rows, in which case Max returns
 // nil.
 func (b *Builder[T]) Max[V any](ctx context.Context, column string) (V, error) {
-	return b.query.Max[V](b.context(ctx), b.schema.column(column))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+
+	return b.query.Max[V](ctx, b.schema.column(column))
 }
 
 // Value returns a single column from the first matching model as V without
@@ -672,7 +733,13 @@ func (b *Builder[T]) Max[V any](ctx context.Context, column string) (V, error) {
 //
 //	title, err := model.Query[Post]().Latest("votes").Value[string](ctx, "title")
 func (b *Builder[T]) Value[V any](ctx context.Context, column string) (V, error) {
-	return b.query.Value[V](b.context(ctx), b.schema.column(column))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+
+	return b.query.Value[V](ctx, b.schema.column(column))
 }
 
 // Pluck returns a slice containing the value of column from every matching
@@ -680,7 +747,12 @@ func (b *Builder[T]) Value[V any](ctx context.Context, column string) (V, error)
 //
 //	titles, err := model.Query[Post]().OrderBy("title").Pluck[string](ctx, "title")
 func (b *Builder[T]) Pluck[V any](ctx context.Context, column string) ([]V, error) {
-	return b.query.Pluck[V](b.context(ctx), b.schema.column(column))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return b.query.Pluck[V](ctx, b.schema.column(column))
 }
 
 // Chunk iterates over matching models in offset-paginated batches of size,
@@ -692,7 +764,10 @@ func (b *Builder[T]) Pluck[V any](ctx context.Context, column string) ([]V, erro
 // iteration can skip records; use [Builder.ChunkByID] when mutating rows in
 // the loop.
 func (b *Builder[T]) Chunk(ctx context.Context, size int) iter.Seq2[[]T, error] {
-	ctx = b.context(ctx)
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return failed[[]T](err)
+	}
 	ordered := b.OrderBy(b.schema.key.Column)
 
 	return ordered.loaded(ctx, ordered.query.ChunkFunc(ctx, size, ordered.get))
@@ -704,7 +779,10 @@ func (b *Builder[T]) Chunk(ctx context.Context, size int) iter.Seq2[[]T, error] 
 // [Builder.Chunk], ChunkByID is safe when the loop updates or deletes the
 // matched rows.
 func (b *Builder[T]) ChunkByID(ctx context.Context, size int) iter.Seq2[[]T, error] {
-	ctx = b.context(ctx)
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return failed[[]T](err)
+	}
 
 	return b.loaded(ctx, b.query.ChunkByIDFunc(ctx, size, b.schema.key.Column, b.get))
 }
@@ -727,6 +805,14 @@ func (b *Builder[T]) loaded(ctx context.Context, pages iter.Seq2[[]T, error]) it
 				return
 			}
 		}
+	}
+}
+
+// failed yields err and nothing else, for a read that can't start.
+func failed[V any](err error) iter.Seq2[V, error] {
+	return func(yield func(V, error) bool) {
+		var zero V
+		yield(zero, err)
 	}
 }
 
@@ -753,7 +839,16 @@ func oneByOne[T any](pages iter.Seq2[[]T, error]) iter.Seq2[T, error] {
 // of affected rows. If T has an UpdatedAt field and values does not include
 // updated_at, Update sets updated_at automatically.
 func (b *Builder[T]) Update(ctx context.Context, values db.Values) (int64, error) {
-	ctx = b.context(ctx)
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	return b.update(ctx, values)
+}
+
+// update runs Update on ctx, which is bound to the builder's connection.
+func (b *Builder[T]) update(ctx context.Context, values db.Values) (int64, error) {
 	values = resolveValues(values)
 	if len(values) == 0 {
 		return 0, nil
@@ -774,20 +869,35 @@ func (b *Builder[T]) Update(ctx context.Context, values db.Values) (int64, error
 // Like [Builder.Update], Increment updates updated_at automatically when T has
 // an UpdatedAt field and does not run hooks or dispatch events.
 func (b *Builder[T]) Increment(ctx context.Context, column string, by int64) (int64, error) {
-	return b.Update(ctx, db.Values{column: adding(b.context(ctx), column, by)})
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	return b.update(ctx, db.Values{column: adding(ctx, column, by)})
 }
 
 // Decrement atomically subtracts by from column on every matching row directly
 // in the database and returns the number of affected rows.
 func (b *Builder[T]) Decrement(ctx context.Context, column string, by int64) (int64, error) {
-	return b.Update(ctx, db.Values{column: adding(b.context(ctx), column, -by)})
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	return b.update(ctx, db.Values{column: adding(ctx, column, -by)})
 }
 
 // Delete removes every matching row directly in the database without loading
 // models, running hooks, or dispatching events, and returns the number of
 // deleted rows.
 func (b *Builder[T]) Delete(ctx context.Context) (int64, error) {
-	return b.query.Delete(b.context(ctx))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	return b.query.Delete(ctx)
 }
 
 // touched checks the columns of values and returns them with updated_at

@@ -270,9 +270,10 @@ type modelGroup struct {
 }
 
 // restore reads the rows of the job's models from the writers of
-// databases, or of ctx's connection for the default database, and sets its model fields to them. It fails with a
-// [*MissingModelsError] when the row of a model or pointer field is gone,
-// naming the first model in field order whose rows are gone.
+// databases, or for a field that names no connection, of the one its
+// model's Connector chooses or ctx's, and sets its model fields to them. It
+// fails with a [*MissingModelsError] when the row of a model or pointer
+// field is gone, naming the first model in field order whose rows are gone.
 func (m *jobModels) restore(ctx context.Context, name string, databases map[string]*db.DB, job, stored reflect.Value) error {
 	keys := map[modelGroup][]any{}
 	keyField := map[modelGroup][]int{}
@@ -293,7 +294,10 @@ func (m *jobModels) restore(ctx context.Context, name string, databases map[stri
 		}
 		conn := databases[g.connection]
 		if g.connection == "" {
-			conn = db.From(ctx)
+			var err error
+			if conn, err = modelConnection(ctx, g.model); err != nil {
+				return err
+			}
 		}
 		rows, err := model.FindAll(conn.Writer().Context(ctx), g.model, keys[g])
 		if err != nil {
@@ -336,6 +340,25 @@ func (m *jobModels) restore(ctx context.Context, name string, databases map[stri
 	}
 
 	return nil
+}
+
+// modelConnection returns the connection that models of type t are read
+// from when their field names none: the one t's [model.Connector] chooses,
+// joining ctx's transaction on it, or else ctx's connection.
+func modelConnection(ctx context.Context, t reflect.Type) (*db.DB, error) {
+	connector, ok := reflect.New(t).Interface().(model.Connector)
+	if !ok {
+		return db.From(ctx), nil
+	}
+	conn, err := connector.Connection(ctx)
+	switch {
+	case err != nil:
+		return nil, err
+	case conn == nil:
+		return db.From(ctx), nil
+	}
+
+	return conn.Within(ctx), nil
 }
 
 // keysOf returns the keys a stored model field holds.

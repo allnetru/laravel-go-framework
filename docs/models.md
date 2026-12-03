@@ -7,6 +7,7 @@
     - [Defining fields](#defining-fields)
     - [Database defaults](#database-defaults)
     - [Timestamps](#timestamps)
+    - [Database connections](#database-connections)
     - [Enum columns](#enum-columns)
     - [JSON columns](#json-columns)
     - [Values over several columns](#values-over-several-columns)
@@ -226,6 +227,37 @@ Because Go cannot distinguish an explicit zero value from an omitted field, use 
 If your model defines `CreatedAt` and `UpdatedAt` fields (as `time.Time` or `*time.Time` to match [`table.Timestamps()`](schema.md#column-types)), Laravel populates both automatically on `model.Create` and refreshes `UpdatedAt` on every update. If you explicitly set a timestamp before creating a model, Laravel preserves your value, which is useful when importing historical records.
 
 Model query methods (`Update`, `Increment`, and `Decrement`) also maintain `updated_at`. Raw [`db.Table`](queries.md) queries do not set timestamps automatically, so supply them explicitly when needed.
+
+<a name="database-connections"></a>
+### Database connections
+
+By default, a model uses the database connection carried by the context you pass it: your application's default database, or the [named connection](database.md#using-more-than-one-database) you selected with `db.Connection`. If a model's table lives on another database, such as users kept in a database that several of your applications share, define a `Connection` method that returns the model's connection, implementing the `model.Connector` interface:
+
+```go
+func (User) Connection(ctx context.Context) (*db.DB, error) {
+	return db.From(db.Connection(ctx, "users")), nil
+}
+```
+
+Laravel then runs every query and write of the model on that connection, whichever connection the context carries, so you don't need to select it at each call. Calling `On` on a query still runs that query on the connection you give it.
+
+Since `Connection` receives the context, a model may choose its connection at runtime. When you query a model, Laravel calls `Connection` on the model's zero value. When you create, update, or delete a model, Laravel calls `Connection` on that model, so a row may choose its database by its own columns. Returning `nil` keeps the model on the context's connection:
+
+```go
+func (o Order) Connection(ctx context.Context) (*db.DB, error) {
+	if o.Region == "" {
+		return nil, nil
+	}
+
+	return db.From(db.Connection(ctx, "orders_"+o.Region)), nil
+}
+```
+
+An error returned by `Connection` is returned by the call that asked for the connection. Functions that take several models, such as `model.CreateMany` and `model.LoadMany`, return an error unless the models choose the same connection.
+
+A relationship's queries run on the related model's connection when the related model has a `Connection` method, and on the parent model's connection otherwise. The join table of a `belongs_to_many` relationship lives with the related table, since one query reads them both. Filters such as `Has` run inside the parent model's query, so they need both tables on the parent's database.
+
+Inside a [transaction](#models-in-transactions), a model joins the transaction when the transaction started on the model's connection, and runs outside of it otherwise. To write several models of another connection in one transaction, start the transaction on that connection, as in `db.Transaction(db.Connection(r, "users"), ...)`. The model's [hooks](#hooks) and the listeners of its [events](#events) receive a context bound to the model's connection.
 
 <a name="enum-columns"></a>
 ### Enum columns
@@ -1162,7 +1194,7 @@ func Vote(r *web.Request) *web.Response {
 }
 ```
 
-Any call that passes `r` instead of `ctx` runs outside the transaction and will not roll back on error.
+Any call that passes `r` instead of `ctx` runs outside the transaction and will not roll back on error. A model that [chooses its own connection](#database-connections) joins the transaction only when the transaction started on that connection.
 
 <a name="serializing-models"></a>
 ## Serializing models

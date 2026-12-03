@@ -95,13 +95,13 @@ func (b *Builder[T]) withLoading(l loading) *Builder[T] {
 //	}
 //	err = model.Load(ctx, &post, "comments.user")
 func Load[T any](ctx context.Context, m *T, relations ...string) error {
-	return query[T]().With(relations...).load(ctx, values(m))
+	return query[T]().With(relations...).loadInto(ctx, values(m), "Load")
 }
 
 // LoadMany eager-loads relations onto every model in models using one query
 // per relationship, replacing any values already stored in those fields.
 func LoadMany[T any](ctx context.Context, models []T, relations ...string) error {
-	return query[T]().With(relations...).loadAll(ctx, models)
+	return query[T]().With(relations...).loadInto(ctx, elems(reflect.ValueOf(models)), "LoadMany")
 }
 
 // LoadQuery eager-loads relation onto an already-loaded model with additional
@@ -111,13 +111,13 @@ func LoadMany[T any](ctx context.Context, models []T, relations ...string) error
 //		return q.Latest("id").Limit(5)
 //	})
 func LoadQuery[T, R any](ctx context.Context, m *T, relation string, clauses func(*Builder[R]) *Builder[R]) error {
-	return query[T]().WithQuery(relation, clauses).load(ctx, values(m))
+	return query[T]().WithQuery(relation, clauses).loadInto(ctx, values(m), "LoadQuery")
 }
 
 // LoadManyQuery eager-loads relation onto every model in models with
 // additional clauses using a single query, applying Limit per parent model.
 func LoadManyQuery[T, R any](ctx context.Context, models []T, relation string, clauses func(*Builder[R]) *Builder[R]) error {
-	return query[T]().WithQuery(relation, clauses).loadAll(ctx, models)
+	return query[T]().WithQuery(relation, clauses).loadInto(ctx, elems(reflect.ValueOf(models)), "LoadManyQuery")
 }
 
 // LoadMissing loads only the requested relationships whose fields on m are
@@ -132,6 +132,10 @@ func LoadManyQuery[T, R any](ctx context.Context, models []T, relation string, c
 // parent relationship was already loaded.
 func LoadMissing[T any](ctx context.Context, m *T, relations ...string) error {
 	b := query[T]().With(relations...)
+	ctx, err := b.schema.connect(ctx, reflect.ValueOf(m).Elem())
+	if err != nil {
+		return err
+	}
 
 	return b.schema.loadMissing(ctx, values(m), b.loading.loads)
 }
@@ -140,8 +144,13 @@ func LoadMissing[T any](ctx context.Context, m *T, relations ...string) error {
 // one query per relationship for the subset of models that need it.
 func LoadManyMissing[T any](ctx context.Context, models []T, relations ...string) error {
 	b := query[T]().With(relations...)
+	loaded := elems(reflect.ValueOf(models))
+	ctx, err := b.schema.connectAll(ctx, loaded, "LoadManyMissing")
+	if err != nil {
+		return err
+	}
 
-	return b.schema.loadMissing(ctx, elems(reflect.ValueOf(models)), b.loading.loads)
+	return b.schema.loadMissing(ctx, loaded, b.loading.loads)
 }
 
 // loadMissing loads each relationship into the models whose field for it
@@ -172,7 +181,12 @@ func (s *schema) loadMissing(ctx context.Context, models []reflect.Value, loads 
 				}
 			}
 		}
-		if err := schemaFor(r.related).loadMissing(ctx, held, g.nested); err != nil {
+		related := schemaFor(r.related)
+		ctx, err := related.connect(ctx, reflect.Value{})
+		if err != nil {
+			return err
+		}
+		if err := related.loadMissing(ctx, held, g.nested); err != nil {
 			return err
 		}
 	}
@@ -198,6 +212,17 @@ func elems(list reflect.Value) []reflect.Value {
 
 func (b *Builder[T]) load(ctx context.Context, models []reflect.Value) error {
 	return b.schema.load(ctx, models, b.loading)
+}
+
+// loadInto loads the builder's relationships and counts into models, which
+// operation was given, on the connection they choose.
+func (b *Builder[T]) loadInto(ctx context.Context, models []reflect.Value, operation string) error {
+	ctx, err := b.schema.connectAll(ctx, models, operation)
+	if err != nil {
+		return err
+	}
+
+	return b.load(ctx, models)
 }
 
 // load loads l into models, which are addressable values of s's type.
@@ -263,6 +288,10 @@ func (s *schema) loadRelation(ctx context.Context, models []reflect.Value, g *gr
 	related := schemaFor(r.related)
 	k := r.keys(s, related)
 	local := s.keyField(k.local, r)
+	ctx, err := related.connect(ctx, reflect.Value{})
+	if err != nil {
+		return err
+	}
 
 	// Each row holds a related model and laravel_parent, the key that
 	// matches it with its parents.

@@ -92,6 +92,25 @@ func (j summarizeJob) Handle(ctx context.Context) error {
 	return nil
 }
 
+// reportedRegion is a region that names the reporting connection itself.
+type reportedRegion jobRegion
+
+func (reportedRegion) TableName() string { return "apptest_job_regions" }
+
+func (reportedRegion) Connection(ctx context.Context) (*db.DB, error) {
+	return db.From(db.Connection(ctx, "reporting")), nil
+}
+
+type reportJob struct {
+	Key    string
+	Region reportedRegion `queue:"model"`
+}
+
+func (j reportJob) Handle(ctx context.Context) error {
+	note(j.Key, "reported "+j.Region.Name)
+	return nil
+}
+
 // welcomeCallback notes the user's name when its batch finishes.
 type welcomeCallback struct {
 	Key  string
@@ -355,6 +374,41 @@ func TestAModelFieldReadsFromTheConnectionItsTagNames(t *testing.T) {
 
 		if got := noted(key); !slices.Equal(got, []string{"summarized North East"}) {
 			t.Errorf("noted %q, want the region read again from the reporting connection", got)
+		}
+	})
+}
+
+func TestAModelFieldReadsFromTheConnectionItsModelChooses(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		reportingURL := "sqlite://" + filepath.Join(t.TempDir(), "reporting.sqlite")
+		reporting, err := db.Open(db.Config{URL: reportingURL}, databaseDrivers...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reporting.Close() })
+		if err := reporting.Schema().Create(t.Context(), "apptest_job_regions", func(table *db.Blueprint) {
+			table.ID()
+			table.String("name")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Database.Connections = map[string]config.Connection{"reporting": {URL: reportingURL}}
+		client, key := modelsClient(t, cfg, conn, reportJob{}), noteKey(t)
+		north := reportedRegion{Name: "North"}
+		if err := model.Create(client.Context(), &north); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := queue.Dispatch(client.Context(), reportJob{Key: key, Region: north}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Table("apptest_job_regions").On(reporting).Where("id", "=", north.ID).Update(t.Context(), db.Values{"name": "North East"}); err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+
+		if got := noted(key); !slices.Equal(got, []string{"reported North East"}) {
+			t.Errorf("noted %q, want the region read again from the connection its model chooses", got)
 		}
 	})
 }

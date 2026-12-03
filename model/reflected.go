@@ -34,6 +34,8 @@ func KeyField(t reflect.Type) (reflect.StructField, error) {
 // FindAll loads all rows of model type t whose primary keys are in keys from
 // ctx's database connection without eager-loading relationships, returning a
 // reflect.Value holding []t in database order and skipping missing keys.
+// FindAll doesn't ask t's [Connector], since its caller chooses the
+// connection.
 func FindAll(ctx context.Context, t reflect.Type, keys []any) (reflect.Value, error) {
 	s := schemaFor(t)
 	models := reflect.New(reflect.SliceOf(t))

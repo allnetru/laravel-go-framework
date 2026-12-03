@@ -194,7 +194,10 @@ func (b *Builder[T]) ForPage(page, perPage int) *Builder[T] {
 // descending primary key, loading any relationships requested via
 // [Builder.With] for each batch.
 func (b *Builder[T]) ChunkByIDDesc(ctx context.Context, size int) iter.Seq2[[]T, error] {
-	ctx = b.context(ctx)
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return failed[[]T](err)
+	}
 
 	return b.loaded(ctx, b.query.ChunkByIDDescFunc(ctx, size, b.schema.key.Column, b.get))
 }
@@ -216,5 +219,10 @@ func (b *Builder[T]) Cursor(ctx context.Context) iter.Seq2[T, error] {
 		}
 	}
 
-	return b.query.Cursor[T](b.context(ctx))
+	ctx, err := b.context(ctx)
+	if err != nil {
+		return failed[T](err)
+	}
+
+	return b.query.Cursor[T](ctx)
 }

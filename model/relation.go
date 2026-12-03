@@ -968,6 +968,9 @@ func compareCount(n int, operator string, count int) bool {
 //		return q.Where("approved", "=", true).OrWhere("user_id", "=", user.ID)
 //	})
 //
+// The query runs on R's connection when R implements [Connector], and
+// otherwise on the one m's Connector chooses, or on ctx's.
+//
 // Related panics if relation is a morph_to relationship (use [Load] or
 // [FindMorph] instead) or does not hold type R.
 func Related[R, T any](m *T, relation string) *Builder[R] {
@@ -979,13 +982,20 @@ func Related[R, T any](m *T, relation string) *Builder[R] {
 	checkRelated[R](s, relation, "Related")
 	related := schemaOf[R]()
 	k := r.keys(s, related)
-
-	value, ok := keyValue(s.keyField(k.local, r).Value(reflect.ValueOf(m).Elem()))
-	if !ok {
-		q := r.rows(s, related, []any{}).Select(r.columns(s, related)...).WhereRaw("1 = 0")
-		return &Builder[R]{schema: related, query: q}
+	v := reflect.ValueOf(m).Elem()
+	b := &Builder[R]{schema: related}
+	if s.connector {
+		parent := reflect.New(v.Type()).Elem()
+		parent.Set(v)
+		b.parent = func(ctx context.Context) (context.Context, error) { return s.connect(ctx, parent) }
 	}
-	q := r.rows(s, related, []any{value}).Select(r.columns(s, related)...).Where(k.remote, "=", value)
 
-	return &Builder[R]{schema: related, query: q}
+	value, ok := keyValue(s.keyField(k.local, r).Value(v))
+	if !ok {
+		b.query = r.rows(s, related, []any{}).Select(r.columns(s, related)...).WhereRaw("1 = 0")
+		return b
+	}
+	b.query = r.rows(s, related, []any{value}).Select(r.columns(s, related)...).Where(k.remote, "=", value)
+
+	return b
 }

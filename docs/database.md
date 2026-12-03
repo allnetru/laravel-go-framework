@@ -865,7 +865,7 @@ func Totals(r *web.Request) *web.Response {
 }
 ```
 
-A name that isn't in `cfg.Database.Connections` panics with the names that are, because a misspelled name is a mistake in your code rather than in the request. To run your [migrations](migrations.md#choosing-a-connection) on a named connection, pass its name to `migrate --database`.
+A name that isn't in `cfg.Database.Connections` panics with the names that are, because a misspelled name is a mistake in your code rather than in the request. To run your [migrations](migrations.md#choosing-a-connection) on a named connection, pass its name to `migrate --database`. A model whose table always lives on one connection may [choose that connection itself](models.md#database-connections), so you don't need to select it at each call.
 
 Because Laravel does not translate raw SQL across database engines, you may check the connection's `Dialect` when writing database-specific SQL. For example, PostgreSQL's `like` is case-sensitive, so a search for names uses `ilike` there:
 
