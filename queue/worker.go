@@ -354,7 +354,7 @@ func (q *Queue) runFailed(ctx context.Context, p *payload, pl place, options Opt
 	}
 	ctx, _, cancel := q.runContext(ctx, p, pl, options)
 	defer cancel()
-	job, decodeErr := q.decode(ctx, d, p.Data)
+	job, decodeErr := q.decode(ctx, d, p.Data, p.Databases)
 	if decodeErr != nil {
 		return
 	}
@@ -420,7 +420,7 @@ func (q *Queue) run(ctx context.Context, p *payload, pl place, options Options) 
 	}
 	ctx, a, cancel := q.runContext(ctx, p, pl, options)
 	defer cancel()
-	job, err := q.decode(ctx, d, p.Data)
+	job, err := q.decode(ctx, d, p.Data, p.Databases)
 	if err != nil {
 		return q.unrestorable(ctx, options, err), nil
 	}

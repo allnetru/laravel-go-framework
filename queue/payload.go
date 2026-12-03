@@ -34,6 +34,9 @@ type payload struct {
 	// restores.
 	Context       jsontext.Value `json:"context,omitempty"`
 	HiddenContext jsontext.Value `json:"hidden_context,omitempty"`
+	// Databases are the database connections the job's model fields were
+	// dispatched on, as [encoded.Databases] holds them.
+	Databases map[string]string `json:"databases,omitempty"`
 }
 
 // encoded is a job ready to store: its name and its JSON.
@@ -42,6 +45,10 @@ type encoded struct {
 	Job        string         `json:"job"`
 	Data       jsontext.Value `json:"data"`
 	DebounceID string         `json:"debounce_id,omitempty"`
+	// Databases names, by field, the database connection that each model
+	// field naming none was dispatched on, unless it's the default
+	// database. The worker reads the field's models from it.
+	Databases map[string]string `json:"databases,omitempty"`
 
 	// value is the job that was encoded, for the fake.
 	value any
@@ -90,6 +97,7 @@ func newPayload(ctx context.Context, job encoded) *payload {
 		Data:         job.Data,
 		DebounceID:   job.DebounceID,
 		DispatchedAt: scope.Now(ctx).Unix(),
+		Databases:    job.Databases,
 	}
 }
 

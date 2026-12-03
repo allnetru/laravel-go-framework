@@ -13,12 +13,14 @@
 // with [NewChain] and [NewBatch].
 //
 // A struct field tagged queue:"model" may hold a model, a pointer to a model,
-// or a slice of models. The queue stores only each model's primary key and
-// reloads the rows from the default database's writer connection before Handle
-// runs, so a worker finds rows created right before dispatch even when read
-// replicas are configured. For a model on another database, name its
-// connection in the tag, such as queue:"model,connection=reporting", or let
-// the model choose it by implementing [model.Connector]. By
+// or a slice of models. The queue stores only each model's primary key, with
+// the database connection the job was dispatched on, and reloads the rows
+// from that connection's writer before Handle runs, so a worker finds rows
+// created right before dispatch even when read replicas are configured. That
+// connection is the one the dispatching context carries, or the one a model
+// that implements [model.Connector] chooses. To read a model from another
+// database, name its connection in the tag, such as
+// queue:"model,connection=reporting". By
 // default, if a referenced row no longer exists when the job runs, the worker
 // deletes the job without running it. Set [Options.FailWhenMissingModels] to
 // fail the job with a [*MissingModelsError] instead.
@@ -369,6 +371,9 @@ func (q *Queue) DefaultConnection() string {
 // dispatch executes.
 func (q *Queue) Dispatch(ctx context.Context, job any) (JobID, error) {
 	e, options, err := q.encode(job)
+	if err == nil {
+		err = q.record(ctx, &e)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -383,6 +388,9 @@ func (q *Queue) Dispatch(ctx context.Context, job any) (JobID, error) {
 // and returns its error, bypassing asynchronous drivers and debouncing.
 func (q *Queue) DispatchSync(ctx context.Context, job any) error {
 	e, options, err := q.encode(job)
+	if err == nil {
+		err = q.record(ctx, &e)
+	}
 	if err != nil {
 		return err
 	}
@@ -412,6 +420,9 @@ func (q *Queue) Bulk(ctx context.Context, jobs ...any) ([]JobID, error) {
 	ids := make([]JobID, len(jobs))
 	for i, job := range jobs {
 		e, options, err := q.encode(job)
+		if err == nil {
+			err = q.record(ctx, &e)
+		}
 		if err != nil {
 			return nil, err
 		}

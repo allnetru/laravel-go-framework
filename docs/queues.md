@@ -337,7 +337,7 @@ type SummarizeRegion struct {
 }
 ```
 
-A model that [chooses its own connection](models.md#database-connections) is read again from the connection it chooses, so its field needs no `connection` option.
+A field without a `connection` option is read again from the connection the job was dispatched on: the connection of the context you dispatched the job with, such as one from `db.Connection`, or the one that a model that [chooses its own connection](models.md#database-connections) chose for itself. So the worker reads the same rows that the job would read if you dispatched it synchronously. Jobs that a running job adds to its chain or batch are dispatched without a context, so their models are read from the default database, or from the connection they choose.
 
 If a model's row no longer exists when the job runs, the worker deletes the job without running it. For example, there's no reason to send a welcome email to a user who has already deleted their account, and retrying the job couldn't bring the row back anyway. The worker logs each job it deletes this way at the `INFO` level, naming the missing model and its IDs, and the [`JobProcessed`](#events) event for the job reports the `queue.MissingModels` outcome. For a slice field, the worker leaves out the models whose rows are gone, and the job runs with the rest.
 

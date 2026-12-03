@@ -94,6 +94,9 @@ func (c *Chain) DelayUntil(t time.Time) *Chain {
 func (c *Chain) Dispatch(ctx context.Context) (JobID, error) {
 	q := c.q.in(ctx, "a queue.NewChain dispatch")
 	built, err := c.build(q)
+	if err == nil {
+		err = q.recordChain(ctx, &built)
+	}
 	if err != nil {
 		return "", err
 	}

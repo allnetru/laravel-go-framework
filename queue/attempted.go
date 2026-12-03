@@ -35,6 +35,9 @@ type Attempted struct {
 // call queuetest.Attempt to assert on the returned [Attempted].
 func (q *Queue) Attempt(ctx context.Context, job any, number int, batch BatchID) Attempted {
 	e, options, err := q.encode(job)
+	if err == nil {
+		err = q.record(ctx, &e)
+	}
 	if err != nil {
 		return Attempted{Outcome: Failed, Err: err}
 	}

@@ -186,6 +186,9 @@ func (b *PendingBatch) Dispatch(ctx context.Context) (BatchID, error) {
 	q := b.q.in(ctx, "a queue.NewBatch dispatch")
 	spec, err := b.build(q)
 	if err == nil {
+		err = q.recordBatch(ctx, spec)
+	}
+	if err == nil {
 		err = q.deduplicates(len(spec.Jobs))
 	}
 	if err != nil {
@@ -333,7 +336,7 @@ func (q *Queue) callback(ctx context.Context, callback encoded, method string, b
 	if !ok {
 		return &UnknownJobError{Job: callback.Job}
 	}
-	value, err := q.decode(ctx, d, callback.Data)
+	value, err := q.decode(ctx, d, callback.Data, callback.Databases)
 	if _, missing := errors.AsType[*MissingModelsError](err); missing && !d.failWhenMissingModels {
 		q.shared.logger.InfoContext(ctx, "skipped a batch callback whose models are gone", "callback", callback.Job, "error", err)
 		return nil

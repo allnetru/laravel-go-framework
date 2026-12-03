@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
 
 	"go.laravel.com/db"
+	"go.laravel.com/internal/scope"
 	"go.laravel.com/model"
 )
 
@@ -267,19 +269,33 @@ func (m *jobModels) fill(job, dispatched reflect.Value) {
 type modelGroup struct {
 	model      reflect.Type
 	connection string
+	// dispatched reports whether connection is the one the models were
+	// dispatched on, rather than the one their field names.
+	dispatched bool
+}
+
+// groupOf returns the group of the field's models: those of its model type
+// in the connection it names, or else the one dispatched names for it.
+func (f modelField) groupOf(dispatched map[string]string) modelGroup {
+	if name, ok := dispatched[f.name]; ok && f.connection == "" {
+		return modelGroup{f.model, name, true}
+	}
+
+	return modelGroup{f.model, f.connection, false}
 }
 
 // restore reads the rows of the job's models from the writers of
-// databases, or for a field that names no connection, of the one its
-// model's Connector chooses or ctx's, and sets its model fields to them. It
-// fails with a [*MissingModelsError] when the row of a model or pointer
-// field is gone, naming the first model in field order whose rows are gone.
-func (m *jobModels) restore(ctx context.Context, name string, databases map[string]*db.DB, job, stored reflect.Value) error {
+// databases, or for a field that names no connection, of the one it was
+// dispatched on, which dispatched names, or else of the one its model's
+// Connector chooses or ctx's, and sets its model fields to them. It fails
+// with a [*MissingModelsError] when the row of a model or pointer field is
+// gone, naming the first model in field order whose rows are gone.
+func (m *jobModels) restore(ctx context.Context, name string, databases map[string]*db.DB, dispatched map[string]string, job, stored reflect.Value) error {
 	keys := map[modelGroup][]any{}
 	keyField := map[modelGroup][]int{}
 	var groups []modelGroup
 	for _, f := range m.fields {
-		g := modelGroup{f.model, f.connection}
+		g := f.groupOf(dispatched)
 		if _, ok := keyField[g]; !ok {
 			groups = append(groups, g)
 			keyField[g] = f.key
@@ -292,8 +308,13 @@ func (m *jobModels) restore(ctx context.Context, name string, databases map[stri
 		if len(keys[g]) == 0 {
 			continue
 		}
-		conn := databases[g.connection]
-		if g.connection == "" {
+		conn, ok := databases[g.connection]
+		switch {
+		case g.dispatched && !ok:
+			return fmt.Errorf("queue: the job %s's %s models were dispatched on the database connection %q, which isn't in config.Database.Connections", name, g.model, g.connection)
+		case g.dispatched:
+			conn = conn.Within(ctx)
+		case g.connection == "":
 			var err error
 			if conn, err = modelConnection(ctx, g.model); err != nil {
 				return err
@@ -312,7 +333,7 @@ func (m *jobModels) restore(ctx context.Context, name string, databases map[stri
 	var missing *MissingModelsError
 	var missingFrom modelGroup
 	for _, f := range m.fields {
-		g := modelGroup{f.model, f.connection}
+		g := f.groupOf(dispatched)
 		target := job.Field(f.index)
 		for _, key := range keysOf(f.shape, stored.Field(f.stored)) {
 			row, ok := found[g][fmt.Sprint(key)]
@@ -361,6 +382,97 @@ func modelConnection(ctx context.Context, t reflect.Type) (*db.DB, error) {
 	return conn.Within(ctx), nil
 }
 
+// dispatchedOn returns, by field, the name of the database connection that
+// each of the job's model fields naming no connection holds its models on:
+// the one each model's [model.Connector] chooses, or else ctx's. It leaves
+// out the default database and a connection databases doesn't name, and
+// returns nil when ctx carries neither an application nor a transaction.
+func (m *jobModels) dispatchedOn(ctx context.Context, name string, databases map[string]*db.DB, job reflect.Value) (map[string]string, error) {
+	if _, ok := scope.Find[interface{ DB() *db.DB }](ctx); !ok && !db.InTransaction(ctx) {
+		return nil, nil
+	}
+	var names map[string]string
+	for _, f := range m.fields {
+		if f.connection != "" {
+			continue
+		}
+		conn, err := f.dispatchedOn(ctx, name, job.Field(f.index))
+		if err != nil {
+			return nil, err
+		}
+		if connection := connectionName(conn, databases); connection != "" {
+			if names == nil {
+				names = map[string]string{}
+			}
+			names[f.name] = connection
+		}
+	}
+
+	return names, nil
+}
+
+// dispatchedOn returns the connection that the field's models, in value,
+// are on: the one they choose when they implement [model.Connector], or
+// else ctx's, or nil when the field holds none. It fails when they choose
+// different connections, since the worker reads them in one query.
+func (f modelField) dispatchedOn(ctx context.Context, job string, value reflect.Value) (*db.DB, error) {
+	var models []reflect.Value
+	switch {
+	case f.shape == oneModel:
+		models = []reflect.Value{value}
+	case value.IsNil():
+	case f.shape == optionalModel:
+		models = []reflect.Value{value.Elem()}
+	default:
+		for i := range value.Len() {
+			models = append(models, value.Index(i))
+		}
+	}
+	if len(models) == 0 {
+		return nil, nil
+	}
+	if !reflect.PointerTo(f.model).Implements(reflect.TypeFor[model.Connector]()) {
+		return db.From(ctx), nil
+	}
+
+	var chosen *db.DB
+	for _, m := range models {
+		copied := reflect.New(f.model)
+		copied.Elem().Set(m)
+		conn, err := copied.Interface().(model.Connector).Connection(ctx)
+		switch {
+		case err != nil:
+			return nil, err
+		case conn == nil:
+			conn = db.From(ctx)
+		}
+		if chosen != nil && conn.Pool() != chosen.Pool() {
+			return nil, fmt.Errorf("queue: the job %s's %s field holds models on different database connections, which the worker can't read back together: dispatch a job for each connection", job, f.name)
+		}
+		chosen = conn
+	}
+
+	return chosen, nil
+}
+
+// connectionName returns the name that databases gives conn's pool, or ""
+// for the default database or a connection it doesn't name.
+func connectionName(conn *db.DB, databases map[string]*db.DB) string {
+	if conn == nil || conn.Pool() == nil {
+		return ""
+	}
+	if d, ok := databases[""]; ok && d.Pool() == conn.Pool() {
+		return ""
+	}
+	for _, name := range slices.Sorted(maps.Keys(databases)) {
+		if databases[name].Pool() == conn.Pool() {
+			return name
+		}
+	}
+
+	return ""
+}
+
 // keysOf returns the keys a stored model field holds.
 func keysOf(shape modelShape, stored reflect.Value) []any {
 	switch {
@@ -380,10 +492,11 @@ func keysOf(shape modelShape, stored reflect.Value) []any {
 }
 
 // decode reads a job of d's type from its stored data, and reads the rows
-// of its model fields again, those of the default database through ctx's
-// connection, so a job that [Queue.DispatchSync] runs in a transaction sees
-// the rows the transaction wrote.
-func (q *Queue) decode(ctx context.Context, d *definition, data []byte) (any, error) {
+// of its model fields again from the connections they were dispatched on,
+// which dispatched names, joining ctx's transaction there, so a job that
+// [Queue.DispatchSync] runs in a transaction sees the rows the transaction
+// wrote.
+func (q *Queue) decode(ctx context.Context, d *definition, data []byte, dispatched map[string]string) (any, error) {
 	job, stored, err := d.read(data)
 	if err != nil {
 		return nil, err
@@ -391,11 +504,73 @@ func (q *Queue) decode(ctx context.Context, d *definition, data []byte) (any, er
 	if d.models == nil {
 		return d.value(job), nil
 	}
-	if err := d.models.restore(ctx, d.name, q.shared.cfg.Databases, job, stored); err != nil {
+	if err := d.models.restore(ctx, d.name, q.shared.cfg.Databases, dispatched, job, stored); err != nil {
 		return nil, err
 	}
 
 	return d.value(job), nil
+}
+
+// record notes in e the connections that its job's model fields were
+// dispatched on, as ctx and the models choose them.
+func (q *Queue) record(ctx context.Context, e *encoded) error {
+	d, ok := q.shared.byType[reflect.TypeOf(e.value)]
+	if !ok || d.models == nil {
+		return nil
+	}
+	databases, err := d.models.dispatchedOn(ctx, d.name, q.shared.cfg.Databases, reflect.Indirect(reflect.ValueOf(e.value)))
+	if err != nil {
+		return err
+	}
+	e.Databases = databases
+
+	return nil
+}
+
+// recordChain records the connections of the model fields of each job and
+// callback that c holds, as [Queue.record] does.
+func (q *Queue) recordChain(ctx context.Context, c *chain) error {
+	for _, l := range c.Jobs {
+		switch {
+		case l.Job != nil:
+			if err := q.record(ctx, l.Job); err != nil {
+				return err
+			}
+		case l.Batch != nil:
+			if err := q.recordBatch(ctx, l.Batch); err != nil {
+				return err
+			}
+		}
+	}
+
+	return q.recordAll(ctx, c.Catch)
+}
+
+// recordBatch records the connections of the model fields of each job and
+// callback that b holds, as [Queue.record] does.
+func (q *Queue) recordBatch(ctx context.Context, b *batchSpec) error {
+	for i := range b.Jobs {
+		if err := q.recordChain(ctx, &b.Jobs[i]); err != nil {
+			return err
+		}
+	}
+	for _, callbacks := range [][]encoded{b.Options.Then, b.Options.Catch, b.Options.Finally} {
+		if err := q.recordAll(ctx, callbacks); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (q *Queue) recordAll(ctx context.Context, all []encoded) error {
+	for i := range all {
+		if err := q.record(ctx, &all[i]); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // readBack decodes a stored job as a worker would, with its models taken

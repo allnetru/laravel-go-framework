@@ -2,6 +2,7 @@ package laravel_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -110,6 +111,70 @@ func (j reportJob) Handle(ctx context.Context) error {
 	note(j.Key, "reported "+j.Region.Name)
 	return nil
 }
+
+// regionalJob notes the name of a region that lives on another database
+// and whose field names no connection.
+type regionalJob struct {
+	Key     string
+	Region  jobRegion   `queue:"model"`
+	Regions []jobRegion `queue:"model"`
+}
+
+func (j regionalJob) Handle(ctx context.Context) error {
+	note(j.Key, "regional "+j.Region.Name)
+	return nil
+}
+
+// districtKey is the context key of the connection a district lives on,
+// which a request sets and a worker doesn't.
+type districtKey struct{}
+
+// district is a region that chooses its connection from the context.
+type district jobRegion
+
+func (district) TableName() string { return "apptest_job_regions" }
+
+func (district) Connection(ctx context.Context) (*db.DB, error) {
+	name, ok := ctx.Value(districtKey{}).(string)
+	if !ok {
+		return nil, errors.New("the context names no district's connection")
+	}
+
+	return db.From(db.Connection(ctx, name)), nil
+}
+
+type districtJob struct {
+	Key       string
+	District  district   `queue:"model"`
+	Districts []district `queue:"model"`
+}
+
+func (j districtJob) Handle(ctx context.Context) error {
+	note(j.Key, "district "+j.District.Name)
+	return nil
+}
+
+// borough is a region whose Home names the connection it lives on.
+type borough struct {
+	ID   int64
+	Home string `db:"-"`
+}
+
+func (borough) TableName() string { return "apptest_job_regions" }
+
+func (b borough) Connection(ctx context.Context) (*db.DB, error) {
+	if b.Home == "" {
+		return nil, nil
+	}
+
+	return db.From(db.Connection(ctx, b.Home)), nil
+}
+
+type boroughsJob struct {
+	Boroughs []borough `queue:"model"`
+}
+
+func (boroughsJob) Handle(ctx context.Context) error { return nil }
 
 // welcomeCallback notes the user's name when its batch finishes.
 type welcomeCallback struct {
@@ -411,6 +476,102 @@ func TestAModelFieldReadsFromTheConnectionItsModelChooses(t *testing.T) {
 			t.Errorf("noted %q, want the region read again from the connection its model chooses", got)
 		}
 	})
+}
+
+// reportingRegions opens the reporting database with the regions table on
+// it, and names it in cfg.
+func reportingRegions(t *testing.T, cfg *config.Config) *db.DB {
+	t.Helper()
+	reportingURL := "sqlite://" + filepath.Join(t.TempDir(), "reporting.sqlite")
+	reporting, err := db.Open(db.Config{URL: reportingURL}, databaseDrivers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reporting.Close() })
+	if err := reporting.Schema().Create(t.Context(), "apptest_job_regions", func(table *db.Blueprint) {
+		table.ID()
+		table.String("name")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Database.Connections = map[string]config.Connection{"reporting": {URL: reportingURL}}
+
+	return reporting
+}
+
+func TestAModelFieldIsReadFromTheConnectionItWasDispatchedOn(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		reporting := reportingRegions(t, cfg)
+		north, south := create(t, reporting, jobRegion{Name: "North"}), create(t, reporting, jobRegion{Name: "South"})
+		client, key := modelsClient(t, cfg, conn, regionalJob{}), noteKey(t)
+
+		ctx := db.Connection(client.Context(), "reporting")
+		if _, err := queue.Dispatch(ctx, regionalJob{Key: key, Region: north, Regions: []jobRegion{north, south}}); err != nil {
+			t.Fatal(err)
+		}
+		payloads, err := db.Table("apptest_jobs").On(conn).Pluck[string](client.Context(), "payload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"databases":{"`, `"Region":"reporting"`, `"Regions":"reporting"`} {
+			if len(payloads) != 1 || !strings.Contains(payloads[0], want) {
+				t.Errorf("the queue stored %q, want the connection the models were dispatched on, as in %s", payloads, want)
+			}
+		}
+		if _, err := db.Table("apptest_job_regions").On(reporting).Where("id", "=", north.ID).Update(t.Context(), db.Values{"name": "North East"}); err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+
+		if got := noted(key); !slices.Equal(got, []string{"regional North East"}) {
+			t.Errorf("noted %q, want the region read again from the connection it was dispatched on", got)
+		}
+
+		key = noteKey(t) + "/chain"
+		if _, err := queue.NewChain(noteJob{Key: key, Note: "first"}, regionalJob{Key: key, Region: south}).Dispatch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+		if got := noted(key); !slices.Equal(got, []string{"first", "regional South"}) {
+			t.Errorf("noted %q, want the chain's second job to read its region from the connection the chain was dispatched on", got)
+		}
+	})
+}
+
+func TestAModelFieldIsReadFromTheConnectionItsModelChoseAtDispatch(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		reporting := reportingRegions(t, cfg)
+		client, key := modelsClient(t, cfg, conn, districtJob{}), noteKey(t)
+		ctx := context.WithValue(client.Context(), districtKey{}, "reporting")
+		east := district{Name: "East"}
+		if err := model.Create(ctx, &east); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := queue.Dispatch(ctx, districtJob{Key: key, District: east}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Table("apptest_job_regions").On(reporting).Where("id", "=", east.ID).Update(t.Context(), db.Values{"name": "Far East"}); err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+
+		if got := noted(key); !slices.Equal(got, []string{"district Far East"}) {
+			t.Errorf("noted %q, want the district read again from the connection it chose when the job was dispatched", got)
+		}
+	})
+}
+
+func TestAModelFieldWhoseModelsChooseDifferentConnectionsFailsTheDispatch(t *testing.T) {
+	cfg := laraveltest.Config()
+	cfg.Database.URL = "sqlite://" + filepath.Join(t.TempDir(), "database.sqlite")
+	reportingRegions(t, cfg)
+	client := laraveltest.New(t, laravel.Options{Config: cfg, Jobs: []any{boroughsJob{}}, Drivers: databaseDrivers})
+
+	_, err := queue.Dispatch(client.Context(), boroughsJob{Boroughs: []borough{{ID: 1, Home: "reporting"}, {ID: 2}}})
+	if want := "queue: the job go.laravel.com_test.boroughsJob's Boroughs field holds models on different database connections"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Dispatch returned %v, want %s", err, want)
+	}
 }
 
 func TestDispatchSyncInATransactionReadsItsModelsThroughIt(t *testing.T) {
